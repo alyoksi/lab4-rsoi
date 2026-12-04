@@ -1,0 +1,43 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app: {{ .Release.Name }}
+    spec:
+      containers:
+        - name: app
+          image: {{ required "set image to the published image reference" .Values.image | quote }}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: {{ .Values.port }}
+          env:
+            {{- range $key, $value := .Values.env }}
+            - name: {{ $key }}
+              value: {{ $value | quote }}
+            {{- end }}
+            {{- if .Values.database }}
+            - name: DB_URL
+              valueFrom:
+                secretKeyRef:
+                  name: booking-db
+                  key: {{ .Values.database }}-url
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /manage/health
+              port: http
+            periodSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /manage/health
+              port: http
+            initialDelaySeconds: 15

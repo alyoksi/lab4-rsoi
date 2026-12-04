@@ -1234,3 +1234,6 @@ buildNumber.properties
 .mvn/timing.properties
 # https://github.com/takari/maven-wrapper#usage-without-binary-jar
 .mvn/wrapper/maven-wrapper.jar
+# Application scripts and PostgreSQL initialization files for the lab.
+!/scripts/
+!/postgres/scripts/

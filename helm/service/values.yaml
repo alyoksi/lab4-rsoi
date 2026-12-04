@@ -1,0 +1,8 @@
+image: ""
+port: 8080
+env: {}
+database: ""
+ingress:
+  enabled: false
+  className: ""
+  host: ""
