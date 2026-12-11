@@ -14,6 +14,7 @@ services:
 
   flight-service:
     build: ./flight-service
+    image: ${DOCKERHUB_USERNAME:-local}/rsoi-flight-service:${IMAGE_TAG:-dev}
     ports:
       - "8060:8060"
     environment:
@@ -24,6 +25,7 @@ services:
 
   ticket-service:
     build: ./ticket-service
+    image: ${DOCKERHUB_USERNAME:-local}/rsoi-ticket-service:${IMAGE_TAG:-dev}
     ports:
       - "8070:8070"
     environment:
@@ -34,6 +36,7 @@ services:
 
   bonus-service:
     build: ./bonus-service
+    image: ${DOCKERHUB_USERNAME:-local}/rsoi-bonus-service:${IMAGE_TAG:-dev}
     ports:
       - "8050:8050"
     environment:
@@ -44,6 +47,7 @@ services:
 
   gateway-service:
     build: ./gateway
+    image: ${DOCKERHUB_USERNAME:-local}/rsoi-gateway:${IMAGE_TAG:-dev}
     ports:
       - "8080:8080"
     environment:
