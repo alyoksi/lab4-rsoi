@@ -1,4 +1,0 @@
-apiVersion: v2
-name: rsoi-service
-description: HTTP service for the flight booking system
-version: 0.1.0

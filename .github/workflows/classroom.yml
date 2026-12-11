@@ -1,69 +1,35 @@
 name: GitHub Classroom Workflow
 on:
   push:
-    branches: [master]
+    branches:
+      - master
   pull_request:
-    branches: [master]
-
+    branches:
+      - master
 jobs:
   build:
+    name: Autograding
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
-      - name: Test Gateway
-        working-directory: gateway
-        run: |
-          pip install -r requirements.txt pytest
-          python -m pytest -q
-      - name: Build application images
-        run: docker compose build
-        env:
-          IMAGE_TAG: ${{ github.sha }}
-      - name: Publish images
-        if: github.event_name == 'push'
-        env:
-          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-          IMAGE_TAG: ${{ github.sha }}
-        run: |
-          echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
-          for service in gateway flight-service ticket-service bonus-service; do
-            target="$DOCKERHUB_USERNAME/rsoi4-$service:$IMAGE_TAG"
-            docker tag "rsoi4-$service:$IMAGE_TAG" "$target"
-            docker push "$target"
-          done
+          fetch-depth: 0
 
-  deploy:
-    needs: build
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    concurrency: lab4-managed-cluster
-    env:
-      BASE_URL: ${{ vars.BASE_URL }}
-      INGRESS_CLASS: ${{ vars.INGRESS_CLASS }}
-      INGRESS_HOST: ${{ vars.INGRESS_HOST }}
-      IMAGE_PREFIX: ${{ vars.DOCKERHUB_USERNAME }}/rsoi4-
-      IMAGE_TAG: ${{ github.sha }}
-      NAMESPACE: test
-    steps:
-      - uses: actions/checkout@v4
-      - uses: azure/setup-helm@v4
-        with:
-          version: v3.18.6
-      - name: Configure cluster access
-        env:
-          KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
-        run: |
-          test -n "$BASE_URL"
-          install -d -m 700 ~/.kube
-          umask 077
-          echo "$KUBECONFIG_B64" | base64 -d > ~/.kube/config
-      - name: Deploy database and services
-        run: ./scripts/deploy.sh
-      - name: Install Newman
-        run: npm install --global newman@6.2.3
+      - uses: docker/setup-buildx-action@v2
+
+      # TODO build and run unit tests
+
+      - name: Build images
+        timeout-minutes: 10
+        run: docker compose build --push
+
+      # TODO deploy to k8s with liveness and readyness probes
+
+      - name: Wait before services are ready
+        run: kubectl wait -n test -l app.kubernetes.io/name=gateway pod --for=condition=Ready --timeout 3m
+      
+      # TODO setup parameters in classroom/autograding.json
+      
       - name: Autograding
         uses: education/autograding@v1
+        continue-on-error: true

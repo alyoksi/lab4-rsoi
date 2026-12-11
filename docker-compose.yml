@@ -14,7 +14,6 @@ services:
 
   flight-service:
     build: ./flight-service
-    image: ${IMAGE_PREFIX:-rsoi4-}flight-service:${IMAGE_TAG:-local}
     ports:
       - "8060:8060"
     environment:
@@ -25,7 +24,6 @@ services:
 
   ticket-service:
     build: ./ticket-service
-    image: ${IMAGE_PREFIX:-rsoi4-}ticket-service:${IMAGE_TAG:-local}
     ports:
       - "8070:8070"
     environment:
@@ -36,7 +34,6 @@ services:
 
   bonus-service:
     build: ./bonus-service
-    image: ${IMAGE_PREFIX:-rsoi4-}bonus-service:${IMAGE_TAG:-local}
     ports:
       - "8050:8050"
     environment:
@@ -47,7 +44,6 @@ services:
 
   gateway-service:
     build: ./gateway
-    image: ${IMAGE_PREFIX:-rsoi4-}gateway:${IMAGE_TAG:-local}
     ports:
       - "8080:8080"
     environment:
