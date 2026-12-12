@@ -1,25 +1,63 @@
-name: Run lab4 test script
+name: GitHub Classroom Workflow
 
 on:
   push:
-    branches:
-      - master
+    branches: [master]
+  pull_request:
+    branches: [master]
 
 permissions:
   contents: read
 
 concurrency:
-  group: lab4-test-bonus-failover
+  group: ${{ github.event_name == 'push' && 'lab4-test-bonus-failover' || github.ref }}
   cancel-in-progress: false
 
 jobs:
-  test:
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
 
-    defaults:
-      run:
-        shell: bash
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Run unit tests
+        run: |
+          python -m pip install -r gateway/requirements.txt pytest
+          python -m pytest -q gateway/test_resilience.py
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        if: github.event_name == 'push'
+        with:
+          username: alyoks1
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build images and publish on master
+        env:
+          DOCKERHUB_USERNAME: alyoks1
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          services=(gateway-service flight-service ticket-service bonus-service)
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            docker compose build --push "${services[@]}"
+          else
+            docker compose build "${services[@]}"
+          fi
+
+  grade:
+    name: Autograding
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      checks: write
 
     steps:
       - uses: actions/checkout@v4
@@ -28,104 +66,59 @@ jobs:
         env:
           KUBE_CONFIG_B64: ${{ secrets.KUBE_CONFIG_B64 }}
         run: |
-          set -euo pipefail
-          : "${KUBE_CONFIG_B64:?В репозитории отсутствует секрет KUBE_CONFIG_B64}"
-
           umask 077
-          export KUBECONFIG="$RUNNER_TEMP/lab4-kubeconfig"
-          printf '%s' "$KUBE_CONFIG_B64" | base64 --decode > "$KUBECONFIG"
-          echo "KUBECONFIG=$KUBECONFIG" >> "$GITHUB_ENV"
-
+          mkdir -p "$HOME/.kube"
+          printf '%s' "${KUBE_CONFIG_B64:?Missing KUBE_CONFIG_B64}" | base64 -d > "$HOME/.kube/config"
           kubectl --request-timeout=15s -n test get deployment bonus-service
+
+      - name: Deploy images and wait for readiness
+        run: |
+          services=(flight-service ticket-service bonus-service gateway)
+          for service in "${services[@]}"; do
+            kubectl -n test set image "deployment/$service" "$service=alyoks1/rsoi-$service:$GITHUB_SHA"
+            kubectl -n test rollout status "deployment/$service" --timeout=3m
+          done
 
       - name: Install Newman
         run: |
-          set -euo pipefail
           npm install --prefix "$RUNNER_TEMP/newman" --no-audit --no-fund newman@6
           echo "$RUNNER_TEMP/newman/node_modules/.bin" >> "$GITHUB_PATH"
 
-      - name: Run teacher's test script
+      - name: Connect localhost:8080 to Traefik
         run: |
-          set -euo pipefail
-
-          base_url="http://127.0.0.1:18080"
-          forward_log="$RUNNER_TEMP/traefik-port-forward.log"
-
-          kubectl -n traefik port-forward --address 127.0.0.1 \
-            svc/traefik 18080:80 > "$forward_log" 2>&1 &
-          forward_pid=$!
-          trap 'kill "$forward_pid" 2>/dev/null || true' EXIT
+          log="$RUNNER_TEMP/traefik.log"
+          kubectl -n traefik port-forward svc/traefik 8080:80 > "$log" 2>&1 < /dev/null &
+          pid=$!
+          echo "$pid" > "$RUNNER_TEMP/traefik.pid"
 
           for attempt in {1..30}; do
-            if ! kill -0 "$forward_pid" 2>/dev/null; then
-              cat "$forward_log"
+            if ! kill -0 "$pid" 2>/dev/null; then
+              cat "$log"
               exit 1
             fi
-            if grep -q 'Forwarding from 127.0.0.1:18080' "$forward_log"; then
-              break
+            if curl -fsS --noproxy '*' --max-time 4 \
+              'http://127.0.0.1:8080/api/v1/flights?page=1&size=1' -o /dev/null; then
+              exit 0
             fi
             sleep 1
           done
 
-          cat "$forward_log"
-          grep -q 'Forwarding from 127.0.0.1:18080' "$forward_log"
-
-          export NO_PROXY="127.0.0.1,localhost"
-          export no_proxy="$NO_PROXY"
-
-          environment="v1/postman/environment.json"
-          jq -e --arg url "$base_url" '
-            if any(.values[]; .key == "baseUrl") then
-              (.values[] | select(.key == "baseUrl") | .value) = $url
-            else
-              error("В Postman environment отсутствует baseUrl")
-            end
-          ' "$environment" > "$RUNNER_TEMP/postman-environment.json"
-          cp "$RUNNER_TEMP/postman-environment.json" "$environment"
-
-          deployment=$(kubectl -n test get deployment bonus-service -o json)
-          if ! jq -e '
-            .spec.replicas == 1 and .status.availableReplicas == 1
-          ' <<< "$deployment" >/dev/null; then
-            echo "Перед тестом у bonus-service должна быть одна доступная реплика"
-            exit 1
-          fi
-
-          echo "RESTORE_BONUS=true" >> "$GITHUB_ENV"
-          kubectl -n test get pods \
-            -l app.kubernetes.io/name=bonus-service \
-            --watch --no-headers |
-            while IFS= read -r line; do
-              printf '[%s] bonus pod: %s\n' "$(date -u +%T.%3N)" "$line"
-            done &
-
-          bash scripts/test-script.sh v1 bonus-service test 2>&1 |
-            while IFS= read -r line; do
-              printf '[%s] %s\n' "$(date -u +%T.%3N)" "$line"
-            done
-
-      - name: Restore bonus-service after the test
-        if: ${{ always() && env.RESTORE_BONUS == 'true' }}
-        run: |
-          set -euo pipefail
-          kubectl --request-timeout=15s -n test scale deployment/bonus-service \
-            --replicas=1
-
-          for attempt in {1..60}; do
-            deployment=$(kubectl --request-timeout=15s -n test \
-              get deployment bonus-service -o json)
-
-            if jq -e '
-              .spec.replicas == 1 and
-              .status.observedGeneration == .metadata.generation and
-              .status.availableReplicas == 1
-            ' <<< "$deployment" >/dev/null; then
-              kubectl -n test get deployment bonus-service
-              exit 0
-            fi
-
-            sleep 2
-          done
-
-          echo "Не удалось подтвердить восстановление bonus-service"
+          cat "$log"
           exit 1
+
+      - name: Run instructor script through Classroom
+        id: grading
+        uses: education/autograding@v1
+
+      - name: Restore bonus-service
+        if: always() && steps.grading.outcome != 'skipped' && steps.grading.outcome != ''
+        run: |
+          kubectl -n test scale deployment/bonus-service --replicas=1
+          kubectl -n test rollout status deployment/bonus-service --timeout=3m
+
+      - name: Close port-forward
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/traefik.pid" ]]; then
+            kill "$(cat "$RUNNER_TEMP/traefik.pid")" 2>/dev/null || true
+          fi
