@@ -40,6 +40,16 @@ step() {
 
   kubectl scale deployment "$deployment" -n "$namespace" --replicas "$replicas" 
 
+  if [[ "$replicas" -gt 0 ]]; then
+    kubectl wait -n "$namespace" pod \
+      -l "app.kubernetes.io/name=$deployment" \
+      --for=create --timeout=90s
+
+    kubectl wait -n "$namespace" pod \
+      -l "app.kubernetes.io/name=$deployment" \
+      --for=condition=Ready --timeout=90s
+  fi
+
   newman run \
     --delay-request=100 \
     --folder=step"$step" \
