@@ -1,35 +1,131 @@
-name: GitHub Classroom Workflow
+name: Run lab4 test script
+
 on:
   push:
     branches:
       - master
-  pull_request:
-    branches:
-      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lab4-test-bonus-failover
+  cancel-in-progress: false
+
 jobs:
-  build:
-    name: Autograding
+  test:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    defaults:
+      run:
+        shell: bash
+
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - uses: docker/setup-buildx-action@v2
+      - name: Connect to Kubernetes
+        env:
+          KUBE_CONFIG_B64: ${{ secrets.KUBE_CONFIG_B64 }}
+        run: |
+          set -euo pipefail
+          : "${KUBE_CONFIG_B64:?В репозитории отсутствует секрет KUBE_CONFIG_B64}"
 
-      # TODO build and run unit tests
+          umask 077
+          export KUBECONFIG="$RUNNER_TEMP/lab4-kubeconfig"
+          printf '%s' "$KUBE_CONFIG_B64" | base64 --decode > "$KUBECONFIG"
+          echo "KUBECONFIG=$KUBECONFIG" >> "$GITHUB_ENV"
 
-      - name: Build images
-        timeout-minutes: 10
-        run: docker compose build --push
+          kubectl --request-timeout=15s -n test get deployment bonus-service
 
-      # TODO deploy to k8s with liveness and readyness probes
+      - name: Install Newman
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/newman" --no-audit --no-fund newman@6
+          echo "$RUNNER_TEMP/newman/node_modules/.bin" >> "$GITHUB_PATH"
 
-      - name: Wait before services are ready
-        run: kubectl wait -n test -l app.kubernetes.io/name=gateway pod --for=condition=Ready --timeout 3m
-      
-      # TODO setup parameters in classroom/autograding.json
-      
-      - name: Autograding
-        uses: education/autograding@v1
-        continue-on-error: true
+      - name: Run teacher's test script
+        run: |
+          set -euo pipefail
+
+          base_url="http://127.0.0.1:18080"
+          forward_log="$RUNNER_TEMP/traefik-port-forward.log"
+
+          kubectl -n traefik port-forward --address 127.0.0.1 \
+            svc/traefik 18080:80 > "$forward_log" 2>&1 &
+          forward_pid=$!
+          trap 'kill "$forward_pid" 2>/dev/null || true' EXIT
+
+          for attempt in {1..30}; do
+            if ! kill -0 "$forward_pid" 2>/dev/null; then
+              cat "$forward_log"
+              exit 1
+            fi
+            if grep -q 'Forwarding from 127.0.0.1:18080' "$forward_log"; then
+              break
+            fi
+            sleep 1
+          done
+
+          cat "$forward_log"
+          grep -q 'Forwarding from 127.0.0.1:18080' "$forward_log"
+
+          export NO_PROXY="127.0.0.1,localhost"
+          export no_proxy="$NO_PROXY"
+
+          environment="v1/postman/environment.json"
+          jq -e --arg url "$base_url" '
+            if any(.values[]; .key == "baseUrl") then
+              (.values[] | select(.key == "baseUrl") | .value) = $url
+            else
+              error("В Postman environment отсутствует baseUrl")
+            end
+          ' "$environment" > "$RUNNER_TEMP/postman-environment.json"
+          cp "$RUNNER_TEMP/postman-environment.json" "$environment"
+
+          deployment=$(kubectl -n test get deployment bonus-service -o json)
+          if ! jq -e '
+            .spec.replicas == 1 and .status.availableReplicas == 1
+          ' <<< "$deployment" >/dev/null; then
+            echo "Перед тестом у bonus-service должна быть одна доступная реплика"
+            exit 1
+          fi
+
+          echo "RESTORE_BONUS=true" >> "$GITHUB_ENV"
+          kubectl -n test get pods \
+            -l app.kubernetes.io/name=bonus-service \
+            --watch --no-headers |
+            while IFS= read -r line; do
+              printf '[%s] bonus pod: %s\n' "$(date -u +%T.%3N)" "$line"
+            done &
+
+          bash scripts/test-script.sh v1 bonus-service test 2>&1 |
+            while IFS= read -r line; do
+              printf '[%s] %s\n' "$(date -u +%T.%3N)" "$line"
+            done
+
+      - name: Restore bonus-service after the test
+        if: ${{ always() && env.RESTORE_BONUS == 'true' }}
+        run: |
+          set -euo pipefail
+          kubectl --request-timeout=15s -n test scale deployment/bonus-service \
+            --replicas=1
+
+          for attempt in {1..60}; do
+            deployment=$(kubectl --request-timeout=15s -n test \
+              get deployment bonus-service -o json)
+
+            if jq -e '
+              .spec.replicas == 1 and
+              .status.observedGeneration == .metadata.generation and
+              .status.availableReplicas == 1
+            ' <<< "$deployment" >/dev/null; then
+              kubectl -n test get deployment bonus-service
+              exit 0
+            fi
+
+            sleep 2
+          done
+
+          echo "Не удалось подтвердить восстановление bonus-service"
+          exit 1
