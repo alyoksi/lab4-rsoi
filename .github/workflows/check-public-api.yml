@@ -11,26 +11,27 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    env:
-      BASE_URL: http://51.250.75.131
-
     steps:
-            - name: Find reachable public Ingress
+      - uses: actions/checkout@v4
+
+      - name: Find reachable public Ingress
         shell: bash
         run: |
-          for base in \
-            http://51.250.75.131 \
-            http://84.201.175.16:30786 \
-            http://51.250.10.201:30786
-          do
+          endpoints=(
+            'http://51.250.75.131'
+            'http://84.201.175.16:30786'
+            'http://51.250.10.201:30786'
+          )
+
+          for base in "${endpoints[@]}"; do
             echo "Проверяю $base"
             date -u '+%F %T UTC'
             if curl --noproxy '*' --silent --show-error --fail \
                 --connect-timeout 5 --max-time 15 \
-                --output flights.json \
+                --output "$RUNNER_TEMP/flights.json" \
                 --write-out 'HTTP %{http_code}\n' \
                 "$base/api/v1/flights?page=1&size=1" &&
-              jq -e '(.items | type) == "array"' flights.json >/dev/null
+              jq -e '(.items | type) == "array"' "$RUNNER_TEMP/flights.json" >/dev/null
             then
               echo "BASE_URL=$base" >> "$GITHUB_ENV"
               echo "Newman будет использовать $base"
@@ -40,8 +41,6 @@ jobs:
 
           echo "Runner не получил список рейсов ни по одному адресу"
           exit 1
-
-      - uses: actions/checkout@v4
 
       - name: Run Newman success scenario
         run: |
