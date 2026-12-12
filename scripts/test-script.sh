@@ -48,6 +48,8 @@ step() {
     kubectl wait -n "$namespace" pod \
       -l "app.kubernetes.io/name=$deployment" \
       --for=condition=Ready --timeout=90s
+
+      sleep 30
   fi
 
   newman run \
