@@ -1,4 +1,4 @@
-name: Check public API
+name: Test Ingress and bonus-service failover
 
 on:
   push:
@@ -15,7 +15,7 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
 
     defaults:
       run:
@@ -24,42 +24,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Find reachable public Ingress
-        run: |
-          set -euo pipefail
-
-          endpoints=(
-            'http://51.250.75.131'
-            'http://84.201.175.16:30786'
-            'http://51.250.10.201:30786'
-          )
-
-          for base in "${endpoints[@]}"; do
-            echo "Проверяю $base"
-            date -u '+%F %T UTC'
-
-            if curl --noproxy '*' --silent --show-error --fail \
-                --connect-timeout 5 --max-time 15 \
-                --output "$RUNNER_TEMP/flights.json" \
-                --write-out 'HTTP %{http_code}\n' \
-                "$base/api/v1/flights?page=1&size=1" &&
-              jq -e '(.items | type) == "array"' "$RUNNER_TEMP/flights.json" >/dev/null
-            then
-              echo "BASE_URL=$base" >> "$GITHUB_ENV"
-              echo "Newman будет использовать $base"
-              exit 0
-            fi
-          done
-
-          echo "Runner не получил список рейсов ни по одному адресу"
-          exit 1
-
       - name: Connect to Kubernetes
         env:
           KUBE_CONFIG_B64: ${{ secrets.KUBE_CONFIG_B64 }}
         run: |
           set -euo pipefail
-          : "${KUBE_CONFIG_B64:?Добавь секрет KUBE_CONFIG_B64 в настройках репозитория}"
+          : "${KUBE_CONFIG_B64:?В репозитории отсутствует секрет KUBE_CONFIG_B64}"
 
           umask 077
           export KUBECONFIG="$RUNNER_TEMP/lab4-kubeconfig"
@@ -70,20 +40,50 @@ jobs:
           kubectl --request-timeout=15s -n test scale deployment/bonus-service \
             --replicas=0 --dry-run=server
 
-      - name: Run success and failover tests
+      - name: Install Newman
+        run: npm install --prefix "$RUNNER_TEMP/newman" --no-audit --no-fund newman@6
+
+      - name: Run success and failover tests through Traefik
         run: |
           set -euo pipefail
 
-          npm install --prefix "$RUNNER_TEMP/newman" --no-audit --no-fund newman@6
+          base_url="http://127.0.0.1:18080"
+          forward_log="$RUNNER_TEMP/traefik-port-forward.log"
+
+          kubectl -n traefik port-forward --address 127.0.0.1 \
+            svc/traefik 18080:80 > "$forward_log" 2>&1 &
+          forward_pid=$!
+          trap 'kill "$forward_pid" 2>/dev/null || true' EXIT
+
+          for attempt in {1..30}; do
+            if ! kill -0 "$forward_pid" 2>/dev/null; then
+              cat "$forward_log"
+              exit 1
+            fi
+            if grep -q 'Forwarding from 127.0.0.1:18080' "$forward_log"; then
+              break
+            fi
+            sleep 1
+          done
+
+          cat "$forward_log"
+          grep -q 'Forwarding from 127.0.0.1:18080' "$forward_log"
+
+          export NO_PROXY="127.0.0.1,localhost"
+          export no_proxy="$NO_PROXY"
+          curl --silent --show-error --fail --max-time 15 \
+            "$base_url/api/v1/flights?page=1&size=1" |
+            jq -e '(.items | type) == "array"'
+
           newman="$RUNNER_TEMP/newman/node_modules/.bin/newman"
           collection="v1/postman/collection.json"
           environment="$RUNNER_TEMP/postman-environment.json"
 
-          jq -e --arg url "$BASE_URL" '
+          jq -e --arg url "$base_url" '
             if any(.values[]; .key == "baseUrl") then
               (.values[] | select(.key == "baseUrl") | .value) = $url
             else
-              error("В окружении Postman отсутствует baseUrl")
+              error("В Postman environment отсутствует baseUrl")
             end
           ' v1/postman/environment.json > "$environment"
 
@@ -95,7 +95,7 @@ jobs:
           ' <<< "$deployment")
 
           if [[ "$replicas" != 1 || -z "$selector" ]]; then
-            echo "Ожидалась одна реплика bonus-service и непустой селектор Pod"
+            echo "Для сценария ожидается одна реплика bonus-service и непустой селектор"
             exit 1
           fi
 
@@ -123,7 +123,7 @@ jobs:
               sleep 2
             done
 
-            echo "Pod bonus-service не завершился за 120 секунд"
+            echo "Pod bonus-service не завершился за время ожидания"
             return 1
           }
 
@@ -132,33 +132,30 @@ jobs:
 
             for attempt in {1..60}; do
               deployment=$(kubectl -n test get deployment bonus-service -o json)
-              if jq -e '
+              if jq -e --argjson expected "$replicas" '
                 .status.observedGeneration == .metadata.generation and
-                .status.availableReplicas == .spec.replicas
+                .status.availableReplicas == $expected
               ' <<< "$deployment" >/dev/null; then
                 return 0
               fi
               sleep 2
             done
 
-            echo "bonus-service не стал доступен за 120 секунд"
+            echo "bonus-service не стал доступен за время ожидания"
             return 1
           }
 
           run_folder success
 
-          # Сохраняем число реплик для восстановления даже при падении Newman.
+          # Отдельный шаг восстановит сервис, если Newman завершится с ошибкой.
           echo "RESTORE_BONUS_REPLICAS=$replicas" >> "$GITHUB_ENV"
 
           stop_bonus
           run_folder step1
-
           start_bonus
           run_folder step2
-
           stop_bonus
           run_folder step3
-
           start_bonus
           run_folder step4
 
@@ -182,7 +179,6 @@ jobs:
               kubectl -n test get deployment bonus-service
               exit 0
             fi
-
             sleep 2
           done
 
