@@ -92,7 +92,17 @@ jobs:
           fi
 
           echo "RESTORE_BONUS=true" >> "$GITHUB_ENV"
-          bash scripts/test-script.sh v1 bonus-service test
+          kubectl -n test get pods \
+            -l app.kubernetes.io/name=bonus-service \
+            --watch --no-headers |
+            while IFS= read -r line; do
+              printf '[%s] bonus pod: %s\n' "$(date -u +%T.%3N)" "$line"
+            done &
+
+          bash scripts/test-script.sh v1 bonus-service test 2>&1 |
+            while IFS= read -r line; do
+              printf '[%s] %s\n' "$(date -u +%T.%3N)" "$line"
+            done
 
       - name: Restore bonus-service after the test
         if: ${{ always() && env.RESTORE_BONUS == 'true' }}
