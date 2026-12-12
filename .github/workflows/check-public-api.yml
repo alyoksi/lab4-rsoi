@@ -1,0 +1,36 @@
+name: Check public API
+
+on:
+  push:
+    branches: [check-public-api]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      BASE_URL: http://51.250.75.131
+
+    steps:
+      - name: Check public Ingress
+        run: |
+          status=$(curl --silent --show-error \
+            --connect-timeout 5 --max-time 15 \
+            --output flights.json --write-out '%{http_code}' \
+            "$BASE_URL/api/v1/flights?page=1&size=10")
+          echo "HTTP $status"
+          test "$status" = 200
+          jq -e '{totalElements, returned: (.items | length)}' flights.json
+
+      - uses: actions/checkout@v4
+
+      - name: Run Newman success scenario
+        run: |
+          npx --yes newman@6 run v1/postman/collection.json \
+            --environment v1/postman/environment.json \
+            --env-var "baseUrl=$BASE_URL" \
+            --folder success \
+            --delay-request 100
