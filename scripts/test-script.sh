@@ -49,7 +49,7 @@ step() {
       -l "app.kubernetes.io/name=$deployment" \
       --for=condition=Ready --timeout=90s
 
-      sleep 30
+      sleep 10
   fi
 
   newman run \
