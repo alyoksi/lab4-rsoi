@@ -1,4 +1,4 @@
-name: Test Ingress and bonus-service failover
+name: Run lab4 test script
 
 on:
   push:
@@ -37,13 +37,14 @@ jobs:
           echo "KUBECONFIG=$KUBECONFIG" >> "$GITHUB_ENV"
 
           kubectl --request-timeout=15s -n test get deployment bonus-service
-          kubectl --request-timeout=15s -n test scale deployment/bonus-service \
-            --replicas=0 --dry-run=server
 
       - name: Install Newman
-        run: npm install --prefix "$RUNNER_TEMP/newman" --no-audit --no-fund newman@6
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/newman" --no-audit --no-fund newman@6
+          echo "$RUNNER_TEMP/newman/node_modules/.bin" >> "$GITHUB_PATH"
 
-      - name: Run success and failover tests through Traefik
+      - name: Run teacher's test script
         run: |
           set -euo pipefail
 
@@ -71,114 +72,48 @@ jobs:
 
           export NO_PROXY="127.0.0.1,localhost"
           export no_proxy="$NO_PROXY"
-          curl --silent --show-error --fail --max-time 15 \
-            "$base_url/api/v1/flights?page=1&size=1" |
-            jq -e '(.items | type) == "array"'
 
-          newman="$RUNNER_TEMP/newman/node_modules/.bin/newman"
-          collection="v1/postman/collection.json"
-          environment="$RUNNER_TEMP/postman-environment.json"
-
+          environment="v1/postman/environment.json"
           jq -e --arg url "$base_url" '
             if any(.values[]; .key == "baseUrl") then
               (.values[] | select(.key == "baseUrl") | .value) = $url
             else
               error("В Postman environment отсутствует baseUrl")
             end
-          ' v1/postman/environment.json > "$environment"
+          ' "$environment" > "$RUNNER_TEMP/postman-environment.json"
+          cp "$RUNNER_TEMP/postman-environment.json" "$environment"
 
           deployment=$(kubectl -n test get deployment bonus-service -o json)
-          replicas=$(jq -r '.spec.replicas' <<< "$deployment")
-          selector=$(jq -r '
-            .spec.selector.matchLabels | to_entries |
-            map("\(.key)=\(.value)") | join(",")
-          ' <<< "$deployment")
-
-          if [[ "$replicas" != 1 || -z "$selector" ]]; then
-            echo "Для сценария ожидается одна реплика bonus-service и непустой селектор"
+          if ! jq -e '
+            .spec.replicas == 1 and .status.availableReplicas == 1
+          ' <<< "$deployment" >/dev/null; then
+            echo "Перед тестом у bonus-service должна быть одна доступная реплика"
             exit 1
           fi
 
-          run_folder() {
-            local folder=$1
-            echo "::group::Newman $folder"
-            "$newman" run "$collection" \
-              --environment "$environment" \
-              --export-environment "$environment.next" \
-              --folder "$folder" \
-              --delay-request 100 \
-              --timeout-request 15000
-            mv "$environment.next" "$environment"
-            echo "::endgroup::"
-          }
+          echo "RESTORE_BONUS=true" >> "$GITHUB_ENV"
+          bash scripts/test-script.sh v1 bonus-service test
 
-          stop_bonus() {
-            kubectl -n test scale deployment/bonus-service --replicas=0
-
-            for attempt in {1..60}; do
-              pods=$(kubectl -n test get pods -l "$selector" -o name)
-              if [[ -z "$pods" ]]; then
-                return 0
-              fi
-              sleep 2
-            done
-
-            echo "Pod bonus-service не завершился за время ожидания"
-            return 1
-          }
-
-          start_bonus() {
-            kubectl -n test scale deployment/bonus-service --replicas="$replicas"
-
-            for attempt in {1..60}; do
-              deployment=$(kubectl -n test get deployment bonus-service -o json)
-              if jq -e --argjson expected "$replicas" '
-                .status.observedGeneration == .metadata.generation and
-                .status.availableReplicas == $expected
-              ' <<< "$deployment" >/dev/null; then
-                return 0
-              fi
-              sleep 2
-            done
-
-            echo "bonus-service не стал доступен за время ожидания"
-            return 1
-          }
-
-          run_folder success
-
-          # Отдельный шаг восстановит сервис, если Newman завершится с ошибкой.
-          echo "RESTORE_BONUS_REPLICAS=$replicas" >> "$GITHUB_ENV"
-
-          stop_bonus
-          run_folder step1
-          start_bonus
-          run_folder step2
-          stop_bonus
-          run_folder step3
-          start_bonus
-          run_folder step4
-
-      - name: Restore and verify bonus-service
-        if: ${{ always() && env.RESTORE_BONUS_REPLICAS != '' }}
+      - name: Restore bonus-service after the test
+        if: ${{ always() && env.RESTORE_BONUS == 'true' }}
         run: |
           set -euo pipefail
-
           kubectl --request-timeout=15s -n test scale deployment/bonus-service \
-            --replicas="$RESTORE_BONUS_REPLICAS"
+            --replicas=1
 
           for attempt in {1..60}; do
             deployment=$(kubectl --request-timeout=15s -n test \
               get deployment bonus-service -o json)
 
-            if jq -e --argjson expected "$RESTORE_BONUS_REPLICAS" '
-              .spec.replicas == $expected and
+            if jq -e '
+              .spec.replicas == 1 and
               .status.observedGeneration == .metadata.generation and
-              .status.availableReplicas == $expected
+              .status.availableReplicas == 1
             ' <<< "$deployment" >/dev/null; then
               kubectl -n test get deployment bonus-service
               exit 0
             fi
+
             sleep 2
           done
 
