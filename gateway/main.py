@@ -112,8 +112,26 @@ async def read_privilege(client: httpx.AsyncClient, username: str):
 
 @app.get("/api/v1/privilege")
 async def get_privilege(x_user_name: str = Header(..., alias="X-User-Name")):
+    deadline = time.monotonic() + 15.0
+
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
-        return await read_privilege(client, x_user_name)
+        while True:
+            remaining = deadline - time.monotonic()
+
+            if remaining <= 0:
+                raise ServiceUnavailable(BONUS_SERVICE)
+
+            try:
+                return await asyncio.wait_for(
+                    read_privilege(client, x_user_name),
+                    timeout=remaining,
+                )
+            except asyncio.TimeoutError as exc:
+                raise ServiceUnavailable(BONUS_SERVICE) from exc
+            except ServiceUnavailable:
+                await asyncio.sleep(
+                    min(1.0, max(0.0, deadline - time.monotonic()))
+                )
 
 
 def ticket_details(ticket, flight):
